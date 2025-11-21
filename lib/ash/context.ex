@@ -26,8 +26,21 @@ defmodule Ash.Context do
     |> add_if_present(map, :actor)
     |> add_if_present(map, :authorize?)
     |> add_if_present(map, :tracer)
+    |> add_tracer_from_private(map)
     |> add_if_present(map, :tenant)
   end
+
+  defp add_tracer_from_private(opts, map) when is_map(map) do
+    case map do
+      %{private: %{tracer: tracer}} when not is_nil(tracer) ->
+        Keyword.put_new(opts, :tracer, tracer)
+
+      _ ->
+        opts
+    end
+  end
+
+  defp add_tracer_from_private(opts, _), do: opts
 
   defp add_if_present(opts, map, key) do
     case Map.fetch(map, key) do
