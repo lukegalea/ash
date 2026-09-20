@@ -52,6 +52,14 @@ defmodule Ash.Info.Manifest.Generator do
     * `:include_private_actions?` - Include private actions (default: `false`).
       Private actions (`public? false`) are omitted from `entrypoints` even
       when explicitly named in `:action_entrypoints`.
+
+  ## Semantic Manifest
+
+    * `:semantic` - When `true`, also build the per-module v0 semantic
+      manifest documents (`Ash.Info.Manifest.Semantic` — source spans,
+      structural symbol ids, per-symbol digests, provenance, and the
+      accepted-vs-normalized type split) and return them under
+      `custom[:semantic]` as `%{module_string => doc}`. Default: `false`.
   """
   @build_opt_keys [
     :include_private_attributes?,
@@ -68,6 +76,7 @@ defmodule Ash.Info.Manifest.Generator do
     action_filter = Keyword.get(opts, :action_entrypoints)
     overrides = Keyword.get(opts, :overrides, [])
     build_opts = Keyword.take(opts, @build_opt_keys)
+    semantic? = Keyword.get(opts, :semantic, false)
 
     always_opts = Keyword.get(overrides, :always, [])
     always_resources = Keyword.get(always_opts, :resources, [])
@@ -163,13 +172,22 @@ defmodule Ash.Info.Manifest.Generator do
 
     types = named_type_entries ++ embedded_type_entries
 
+    custom =
+      if semantic? do
+        {:ok, semantic_docs} = Ash.Info.Manifest.Semantic.generate_for_app(otp_app, build_opts)
+        %{semantic: semantic_docs}
+      else
+        %{}
+      end
+
     {:ok,
      %Ash.Info.Manifest{
        resources: resources,
        types: types,
        entrypoints: entrypoints,
        filter_capabilities: filter_capabilities,
-       sort_capabilities: sort_capabilities
+       sort_capabilities: sort_capabilities,
+       custom: custom
      }}
   end
 
