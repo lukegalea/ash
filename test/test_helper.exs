@@ -8,6 +8,14 @@
 # avoid Elixir's "application not available" warning for a fake otp_app.
 Application.put_env(:ash_manifest_test, :ash_domains, [Ash.Test.Manifest.Domain])
 
+# The semantic manifest tests use their own otp_app for the same reason: the
+# v0 documents are per-module, but discovery goes through the same
+# `Ash.Info.domains/1` mechanism, and a separate app keeps these fixtures from
+# changing what the app-scoped manifest tests see.
+Application.put_env(:ash_semantic_manifest_test, :ash_domains, [
+  Ash.Test.SemanticManifest.Domain
+])
+
 # We compile modules with the same name often while testing the DSL
 Mimic.copy(Ash.Reactor.Notifications)
 Mimic.copy(Ash.DataLayer)
