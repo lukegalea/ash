@@ -42,3 +42,6 @@ shell.nix
 .vscode
 .elixir-tools
 .claude
+
+# ExUnit tmp_dir fixture output
+/tmp/
