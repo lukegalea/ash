@@ -333,6 +333,9 @@ defmodule Ash.Resource do
             by_namespace,
             __ENV__
           )
+
+          require Ash.CodeInterface.SpecGenerator
+          Ash.CodeInterface.SpecGenerator.generate_resource_interface_specs(__MODULE__)
         end
       end
 

@@ -151,6 +151,9 @@ defmodule Ash.Domain do
           __ENV__
         )
       end
+
+      require Ash.CodeInterface.SpecGenerator
+      Ash.CodeInterface.SpecGenerator.generate_domain_interface_specs(__MODULE__)
     end
   end
 end

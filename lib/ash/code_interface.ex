@@ -404,7 +404,13 @@ defmodule Ash.CodeInterface do
         quote do
           @moduledoc false
           require Ash.CodeInterface
+          require Ash.CodeInterface.SpecGenerator
           Ash.CodeInterface.define_interface(unquote(domain), unquote(resource), unquote(escaped))
+
+          Ash.CodeInterface.SpecGenerator.generate_resource_interface_specs(
+            unquote(resource),
+            unquote(escaped)
+          )
         end,
         Macro.Env.location(env)
       )
