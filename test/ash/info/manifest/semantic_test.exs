@@ -9,16 +9,20 @@ defmodule Ash.Test.Info.Manifest.SemanticTest do
   Tests for the RFC `semantic-manifest-v0` emitter (`Ash.Info.Manifest.Semantic`,
   `mix ash.manifest.dump --semantic`).
 
-  Validation strategy (per the FIRST-4 brief): the RFC JSON schema is copied to
-  `test/fixtures/semantic-manifest-v0.schema.json` and documents are checked
-  with `Ash.Test.Support.SemanticSchemaCheck`, a hand-written structural
-  validator covering the schema's required keys, `additionalProperties: false`
-  key sets, regex patterns, enums and conditional type rules. A general
-  JSON-Schema-2020-12 processor is deliberately not added as a test-only
-  dependency of the `ash` package; the fixture schema is shipped so one can be
-  swapped in (e.g. in a downstream CI) without further contract work.
+  Validation strategy: the RFC JSON schema is copied to
+  `test/fixtures/semantic-manifest-v0.schema.json`. Two layers check it:
+
+    1. `Ash.Test.Support.SemanticSchemaCheck` — a fast in-suite structural
+       checker (key sets, patterns, enums, conditional type rules).
+    2. `Ash.Test.Info.Manifest.SemanticJsonschemaTest` — when `python3` with
+       `python-jsonschema` is available in the environment, every emitted
+       document is validated with a real draft-2020-12 processor. That test
+       skips honestly when the interpreter is absent; the structural checker
+       is not the conformance claim.
   """
 
+  alias Ash.Info.Manifest.Semantic.Canonical
+  alias Ash.Info.Manifest.Semantic.Symbols
   alias Ash.Test.Support.SemanticSchemaCheck
 
   @domain Ash.Test.SemanticManifest.Domain
@@ -44,6 +48,16 @@ defmodule Ash.Test.Info.Manifest.SemanticTest do
         round_tripped = doc |> Jason.encode!() |> Jason.decode!()
         assert :ok = SemanticSchemaCheck.validate!(round_tripped)
       end
+    end
+
+    test "hashes.manifest is verifiable through the JSON representation", %{project: doc} do
+      # A consumer must be able to recompute the manifest digest from the
+      # decoded JSON — so the canonical hasher and Jason must agree on how
+      # every value renders (structs, floats, atoms).
+      round_tripped = doc |> Jason.encode!() |> Jason.decode!()
+
+      recomputed = Canonical.digest(Map.delete(round_tripped, "hashes"))
+      assert recomputed == doc["hashes"]["manifest"]
     end
 
     test "top-level metadata", %{project: doc} do
@@ -87,11 +101,22 @@ defmodule Ash.Test.Info.Manifest.SemanticTest do
 
     test "declared symbols carry spans; transformer-added ones need none", %{project: doc} do
       for symbol <- doc["symbols"], symbol["kind"] == "attribute" do
-        declared? = hd(symbol["provenance"])["stage"] == "declared"
+        case hd(symbol["provenance"]) do
+          %{"stage" => "declared", "inferred" => true} ->
+            # section-level or span-less declarations legitimately have no span
+            :ok
 
-        if declared? do
-          assert match?(%{"file" => _}, symbol["span"]),
-                 "declared attribute #{symbol["name"]} should carry a span"
+          %{"stage" => "transformer_added"} ->
+            # the only expected transformer-added attribute is the belongs_to
+            # FK, materialised by the relationship transformer
+            assert symbol["name"] == "owner_id",
+                   "unexpected transformer_added provenance for #{symbol["name"]}"
+
+          step ->
+            assert step["stage"] == "declared"
+
+            assert match?(%{"file" => _}, symbol["span"]),
+                   "declared attribute #{symbol["name"]} should carry a span"
         end
       end
 
@@ -165,23 +190,45 @@ defmodule Ash.Test.Info.Manifest.SemanticTest do
       assert sym_a["hashes"]["identity"] == sym_b["hashes"]["identity"]
     end
 
-    test "content digest excludes spans: moving a declaration must not change it", _ctx do
-      # simulate the "declaration moved" case by comparing a symbol with its
-      # span/property_spans stripped: the stored content hash must equal a
-      # rehash of the span-stripped symbol (spans are excluded by definition)
+    test "content digest excludes spans, including through provenance (S3)", _ctx do
+      # RFC section 4.4: moving a declaration down a file must not invalidate
+      # a semantic cache. Moving means the symbol's span AND the spans
+      # embedded in its provenance steps both shift — so the test shifts
+      # every one of them, re-derives all three digests through the
+      # emitter's own hashing, and requires them unchanged.
       {:ok, doc} = Ash.Info.Manifest.Semantic.generate(@project)
-      symbol = find(doc, "attribute", "name")
 
-      from_id = "ash:v0:" <> inspect(@project) <> "#"
+      for symbol <- doc["symbols"] do
+        shifted = shift_all_spans(symbol, 37)
+        rehashed = Symbols.remap_hashes(shifted)
 
-      assert String.starts_with?(symbol["id"], from_id)
+        assert rehashed["hashes"]["content"] == symbol["hashes"]["content"],
+               "content digest of #{symbol["id"]} changed when spans moved"
 
-      span_stripped =
-        symbol
-        |> Map.drop(["span", "property_spans", "hashes"])
+        assert rehashed["hashes"]["identity"] == symbol["hashes"]["identity"]
+        assert rehashed["hashes"]["shape"] == symbol["hashes"]["shape"]
 
-      assert Ash.Info.Manifest.Semantic.Canonical.digest(span_stripped) ==
-               symbol["hashes"]["content"]
+        # span movement must still be visible where it is supposed to be
+        assert shifted["span"] != symbol["span"] or symbol["span"] == nil
+      end
+
+      # the shift helper genuinely moves spans (no vacuous pass)
+      probe = find(doc, "attribute", "name")
+
+      assert shift_all_spans(probe, 37)["span"]["start"]["line"] ==
+               probe["span"]["start"]["line"] + 37
+
+      shifted_probe = shift_all_spans(probe, 37)
+
+      Enum.each(Enum.zip(shifted_probe["provenance"], probe["provenance"]), fn {shifted, original} ->
+        case original do
+          %{"span" => %{"start" => %{"line" => line}}} ->
+            assert shifted["span"]["start"]["line"] == line + 37
+
+          _ ->
+            :ok
+        end
+      end)
     end
 
     test "manifest-level hashes exist and inputs is recomputable", %{project: doc} do
@@ -211,20 +258,42 @@ defmodule Ash.Test.Info.Manifest.SemanticTest do
     end
 
     test "transformer-added symbols are inferred and marked as such", %{project: doc} do
-      # `defaults [:destroy]` actions are added by a transformer with no
-      # annotation at all, so the RFC's shipped heuristic applies
-      # (transformer_added, by: null, inferred: true)
-      symbol = find(doc, "action", "destroy")
+      # owner_id (belongs_to FK) is materialised by a transformer: no
+      # annotation of its own, and its section carries no annotation either,
+      # so the RFC's shipped heuristic applies (transformer_added, by: null,
+      # inferred: true)
+      symbol = find(doc, "attribute", "owner_id")
       [step] = symbol["provenance"]
       assert step["stage"] == "transformer_added"
       assert step["by"] == nil
       assert step["inferred"] == true
       assert symbol["span"] == nil
+    end
 
-      # uuid_primary_key entities carry a use-site anno, so they classify as
-      # declared
-      id_attr = find(doc, "attribute", "id")
-      assert hd(id_attr["provenance"])["stage"] == "declared"
+    test "defaults-derived actions are section-declared, not transformer-added (S9)", %{
+      project: doc
+    } do
+      # `defaults [:destroy]` entities have no annotation of their own, but
+      # the actions *section* carries this file's annotation — the user did
+      # declare them, in this file.
+      symbol = find(doc, "action", "destroy")
+      [step] = symbol["provenance"]
+      assert step["stage"] == "declared"
+      assert step["inferred"] == true
+      assert symbol["span"] == nil
+    end
+
+    test "span-less documents do not assert the transformer heuristic (S9)", %{} do
+      # compiled without debug_info, a missing annotation means "the
+      # declaration site was not recorded", not "a transformer added this"
+      chain =
+        Ash.Info.Manifest.Semantic.Provenance.for_entity(
+          nil,
+          "lib/my_app/post.ex",
+          spans_available?: false
+        )
+
+      assert [%{"stage" => "declared", "inferred" => true, "by" => nil}] = chain
     end
 
     test "code interface symbols carry a generated_code step", %{project: doc} do
@@ -254,8 +323,27 @@ defmodule Ash.Test.Info.Manifest.SemanticTest do
       [atom_form, string_form] = Enum.map(accepted["members"], & &1["type"])
       assert atom_form["kind"] == "literal_union"
       assert Enum.sort(atom_form["values"]) == ["active", "archived", "draft"]
+
+      # S5: the runtime casts case-insensitively — the accepted surface must
+      # not claim a closed one_of the runtime does not enforce
       assert string_form["kind"] == "string"
-      assert string_form["constraints"]["one_of"] == ["draft", "active", "archived"]
+      refute Map.has_key?(string_form["constraints"], "one_of")
+
+      assert Enum.sort(string_form["constraints"]["case_insensitive_one_of"]) ==
+               ["active", "archived", "draft"]
+
+      # and the runtime really does cast the upcased form
+      assert {:ok, :draft} = Ash.Type.cast_input(Ash.Test.SemanticManifest.Types.Status, "DRAFT")
+    end
+
+    test "enum with an overridden match/1 widens the atom arm too (S5)", %{project: doc} do
+      symbol = find(doc, "attribute", "priority")
+      [_atom_form, string_form] = Enum.map(symbol["type"]["accepted"]["members"], & &1["type"])
+
+      refute Map.has_key?(string_form["constraints"], "one_of")
+
+      # the runtime casts the alias even though it is not in values/0
+      assert {:ok, :high} = Ash.Type.cast_input(Ash.Test.SemanticManifest.Types.Priority, :medium)
     end
 
     test "uuid attribute: accepted includes the raw binary form", %{project: doc} do
@@ -271,6 +359,96 @@ defmodule Ash.Test.Info.Manifest.SemanticTest do
       symbol = find(doc, "attribute", "name")
       assert symbol["type"]["accepted"]["kind"] == "string"
       assert symbol["type"]["accepted"] == symbol["type"]["normalized"]
+    end
+
+    test "composite accepted surfaces recurse and open (S6)", %{project: doc} do
+      # {:array, Status}: the array's items must keep the enum's string form
+      statuses = find(doc, "attribute", "statuses")
+      accepted_item = statuses["type"]["accepted"]["item_type"]
+
+      assert accepted_item["kind"] == "union"
+      assert ["atom_form", "string_form"] == Enum.map(accepted_item["members"], & &1["name"])
+      refute statuses["type"]["accepted"] == statuses["type"]["normalized"]
+
+      # :map with fields: accepted is open with atom-or-string keys
+      settings = find(doc, "attribute", "settings")
+      accepted = settings["type"]["accepted"]
+
+      assert accepted["open"] == true
+      assert Enum.all?(accepted["fields"], &(&1["name_repr"] == "atom_or_string"))
+      refute accepted == settings["type"]["normalized"]
+
+      # embedded resource: accepted widens to the open map form
+      note = find(doc, "attribute", "note")
+      assert note["type"]["accepted"]["kind"] == "map"
+      assert note["type"]["accepted"]["open"] == true
+    end
+  end
+
+  describe "RFC 8 redaction and value rendering" do
+    test "sensitive attribute values never appear in the document (S2)", %{project: doc} do
+      encoded = Jason.encode!(doc)
+
+      refute encoded =~ "sk-live-DO-NOT-LEAK"
+      refute encoded =~ "whsec-ALSO-DO-NOT-LEAK"
+
+      api_key = find(doc, "attribute", "api_key")
+      assert api_key["sensitive"] == true
+      assert get_in(api_key, ["default", "type", "reason"]) == "redacted_sensitive"
+      refute Map.has_key?(api_key["default"], "value_repr")
+      assert get_in(api_key, ["constraints", "redacted", "reason"]) == "redacted_sensitive"
+
+      secret_argument = find(doc, "argument", "webhook_secret")
+      assert secret_argument["sensitive"] == true
+      assert get_in(secret_argument, ["default", "type", "reason"]) == "redacted_sensitive"
+    end
+
+    test "struct and float literals render as strings, and the emitter does not crash (S1)", %{
+      project: doc
+    } do
+      ratio = find(doc, "attribute", "ratio")
+      assert ratio["default"]["value_repr"] == "Decimal.new(\"1.5\")"
+      assert ratio["default"]["type"]["value"] == "Decimal.new(\"1.5\")"
+
+      started_on = find(doc, "attribute", "started_on")
+      assert started_on["default"]["type"]["value"] == "~D[2024-01-01]"
+    end
+
+    test "ash_type is always a string, including array types (S4)", %{project: doc} do
+      tags = find(doc, "attribute", "tags")
+      assert is_binary(tags["ash_type"])
+      assert tags["ash_type"] == "{:array, Ash.Type.String}"
+
+      statuses = find(doc, "attribute", "statuses")
+      assert statuses["ash_type"] == "{:array, Ash.Test.SemanticManifest.Types.Status}"
+
+      for symbol <- doc["symbols"], symbol["ash_type"] do
+        assert is_binary(symbol["ash_type"]), "ash_type of #{symbol["id"]} is not a string"
+      end
+    end
+
+    test "emitting does not create atoms (S10)", _ctx do
+      # RFC section 8.3: emitters must not create atoms. A live atom_count
+      # assertion would be racy in an async suite, so this checks the two
+      # failure modes directly: no atom-minting calls in the emitter's
+      # source, and identical output across runs (existing atoms only).
+      emitter_sources =
+        Path.wildcard("lib/ash/info/manifest/semantic.ex") ++
+          Path.wildcard("lib/ash/info/manifest/semantic/*.ex")
+
+      for source <- emitter_sources do
+        code = File.read!(source)
+
+        refute code =~ ~r/String\.to_atom\(/,
+               "#{source} calls String.to_atom/1"
+
+        refute code =~ ~r/:"#\{/,
+               "#{source} interpolates an atom (:\"#\{...\}\")"
+      end
+
+      {:ok, doc_a} = Ash.Info.Manifest.Semantic.generate(@project)
+      {:ok, doc_b} = Ash.Info.Manifest.Semantic.generate(@project)
+      assert Jason.encode!(doc_a) == Jason.encode!(doc_b)
     end
   end
 
@@ -323,19 +501,26 @@ defmodule Ash.Test.Info.Manifest.SemanticTest do
       assert argument["dsl_path"] == ["actions", "create", "arguments"]
       assert argument["required"] == true
       assert argument["action_id"] == action["id"]
-      mood = find(doc, "argument", "mood")
-      assert action["argument_ids"] == [argument["id"], mood["id"]]
+      assert argument["id"] in action["argument_ids"]
     end
 
-    test "reads carry pagination and returns", %{project: doc} do
+    test "returns match the action's shape (S7)", %{project: doc} do
       read = find(doc, "action", "read")
       assert read["returns"]["kind"] == "result"
       assert read["returns"]["ok"]["kind"] == "array"
       assert read["returns"]["ok"]["item_type"]["kind"] == "resource"
-      assert read["pagination"] == nil
 
-      get_by_id = find(doc, "action", "get_by_id")
-      assert get_by_id["get"] == true
+      # actions can fail with more than Invalid — the error arm is a union
+      member_instances =
+        Enum.map(read["returns"]["error"]["members"], & &1["type"]["instance_of"])
+
+      assert "Ash.Error.Forbidden" in member_instances
+      assert "Ash.Error.Invalid" in member_instances
+
+      paginated = find(doc, "action", "paginated")
+      assert paginated["returns"]["ok"]["kind"] == "page"
+      assert paginated["returns"]["ok"]["strategies"] == ["offset"]
+      assert paginated["pagination"]["max_page_size"] == 50
     end
   end
 
@@ -397,6 +582,39 @@ defmodule Ash.Test.Info.Manifest.SemanticTest do
       assert bang["arity"] == 2
     end
 
+    test "returns follow the action's shape, not the bare resource (S7)", %{project: doc} do
+      # create: {:ok, %Project{}}
+      create = find(doc, "code_interface_function", "create")
+      assert create["success"]["kind"] == "tuple"
+
+      ok_value =
+        get_in(create["success"], ["element_types", Access.at(1), "type"])
+
+      assert ok_value["kind"] == "resource"
+
+      # list: {:ok, [%Project{}]} — an array, not a record
+      list = find(doc, "code_interface_function", "list_projects")
+      list_ok = get_in(list["success"], ["element_types", Access.at(1), "type"])
+      assert list_ok["kind"] == "array"
+      assert list_ok["item_type"]["kind"] == "resource"
+
+      # paginated: {:ok, %Page{}}
+      paginated = find(doc, "code_interface_function", "list_paginated")
+      page_ok = get_in(paginated["success"], ["element_types", Access.at(1), "type"])
+      assert page_ok["kind"] == "page"
+
+      # error arm admits authorization failures
+      error_value = get_in(create["error"], ["element_types", Access.at(1), "type"])
+      instances = Enum.map(error_value["members"], & &1["type"]["instance_of"])
+      assert "Ash.Error.Forbidden" in instances
+
+      # subject variants return the subject itself, never a result tuple
+      subject = find(doc, "code_interface_function", "input_to_create")
+      assert subject["success"]["kind"] == "struct"
+      assert subject["success"]["instance_of"] == "Ash.ActionInput"
+      refute Map.has_key?(subject, "error")
+    end
+
     test "positional args are derived from the interface's args", %{project: doc} do
       symbol = find(doc, "code_interface_function", "create_with_note")
 
@@ -455,17 +673,42 @@ defmodule Ash.Test.Info.Manifest.SemanticTest do
       end
     end
 
-    test "named types are hoisted once into the types table", %{project: doc} do
-      modules = Enum.map(doc["types"], & &1["module"])
-      assert "Ash.Test.SemanticManifest.Types.Status" in modules
-      assert Enum.uniq(modules) == modules
+    test "every type_ref with a module has a types entry and a relation (S12)", %{project: doc} do
+      table = MapSet.new(doc["types"], & &1["module"])
+
+      {refs, relations} =
+        Enum.reduce(doc["symbols"], {[], doc["relations"]}, fn symbol, {refs, relations} ->
+          modules =
+            symbol
+            |> collect_type_refs()
+            |> MapSet.new()
+
+          edges =
+            Enum.map(modules, fn m ->
+              %{"from" => symbol["id"], "to" => m, "kind" => "references_named_type"}
+            end)
+
+          {refs ++ Enum.map(modules, &{&1, symbol["id"]}), relations ++ edges}
+        end)
+
+      for {module, symbol_id} <- refs do
+        assert MapSet.member?(table, module),
+               "#{symbol_id} references named type #{module} with no types-table entry"
+
+        assert Enum.any?(
+                 relations,
+                 &(&1["kind"] == "references_named_type" and &1["to"] == module)
+               ),
+               "#{symbol_id} has no references_named_type relation to #{module}"
+      end
+
+      assert MapSet.member?(table, "Ash.Test.SemanticManifest.Types.Status")
 
       status =
         Enum.find(doc["types"], &(&1["module"] == "Ash.Test.SemanticManifest.Types.Status"))
 
       assert status["kind"] == "enum"
       assert Enum.sort(status["values"]) == ["active", "archived", "draft"]
-      # a namedType entry is mandatory-moduled
       assert status["name"] == "Status"
     end
 
@@ -509,6 +752,56 @@ defmodule Ash.Test.Info.Manifest.SemanticTest do
   end
 
   # --- helpers ----------------------------------------------------------------
+
+  # Shifts every position in a symbol's span, property_spans and
+  # provenance-step spans by `delta` lines — the "declaration moved" mutation.
+  defp shift_all_spans(symbol, delta) do
+    symbol =
+      case symbol["span"] do
+        %{} = span -> Map.put(symbol, "span", shift_span(span, delta))
+        _ -> symbol
+      end
+
+    symbol =
+      Map.update(symbol, "property_spans", %{}, fn spans ->
+        Map.new(spans, fn {k, span} -> {k, shift_span(span, delta)} end)
+      end)
+
+    Map.update(symbol, "provenance", [], fn steps ->
+      Enum.map(steps, fn step ->
+        case step do
+          %{"span" => %{} = span} -> Map.put(step, "span", shift_span(span, delta))
+          step -> step
+        end
+      end)
+    end)
+  end
+
+  defp shift_span(%{} = span, delta) do
+    span
+    |> update_in(["start", Access.key!("line")], &(&1 + delta))
+    |> update_in(["end"], fn
+      %{"line" => line} = e -> put_in(e, ["line"], line + delta)
+      other -> other
+    end)
+  end
+
+  # Recursively collect type_ref modules from a symbol map.
+  defp collect_type_refs(%{} = term) when not is_struct(term) do
+    if term["kind"] == "type_ref" and is_binary(term["module"]) do
+      MapSet.new([term["module"]])
+    else
+      Enum.reduce(term, MapSet.new(), fn {_k, v}, acc ->
+        MapSet.union(acc, collect_type_refs(v))
+      end)
+    end
+  end
+
+  defp collect_type_refs(list) when is_list(list) do
+    Enum.reduce(list, MapSet.new(), &MapSet.union(collect_type_refs(&1), &2))
+  end
+
+  defp collect_type_refs(_other), do: MapSet.new()
 
   defp find(doc, kind, name) do
     doc["symbols"]

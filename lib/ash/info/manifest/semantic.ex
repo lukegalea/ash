@@ -107,6 +107,21 @@ defmodule Ash.Info.Manifest.Semantic do
 
     {symbols, relations, types} = symbols_and_relations(module_kind, ctx)
 
+    {symbols, relations, types} =
+      if spans_absent?(symbols) and not debug_info?() do
+        # No annotation anywhere and the running compiler confirms
+        # debug_info is off: the span-less-ness is an artifact of
+        # compilation, not a property of the declarations. Rebuild with
+        # `spans_available?: false` so provenance reports "declaration site
+        # not recorded" instead of asserting the transformer heuristic for
+        # every hand-written symbol (RFC section 4.5: a span-less document
+        # is legal; section 2.3: annotations exist only under debug_info).
+        ctx = %{ctx | opts: Keyword.put(ctx.opts, :spans_available?, false)}
+        symbols_and_relations(module_kind, ctx)
+      else
+        {symbols, relations, types}
+      end
+
     files = files(module, symbols)
     extensions = extension_modules(module)
 
@@ -133,6 +148,10 @@ defmodule Ash.Info.Manifest.Semantic do
       "inputs" => inputs,
       "manifest" => Canonical.digest(Map.delete(doc, "hashes"))
     })
+  end
+
+  defp spans_absent?(symbols) do
+    not Enum.any?(symbols, &match?(%{"file" => _}, &1["span"]))
   end
 
   defp symbols_and_relations("resource", ctx) do
@@ -172,35 +191,6 @@ defmodule Ash.Info.Manifest.Semantic do
     policy_symbols = Symbols.policy_symbols(ctx)
     section_symbols = Symbols.section_symbols(ctx)
 
-    field_relations =
-      Enum.flat_map(attribute_symbols ++ calculation_symbols ++ aggregate_symbols, fn symbol ->
-        TypeTerms.collect_named_types(symbol["type"], MapSet.new())
-        |> MapSet.union(
-          TypeTerms.collect_named_types(
-            symbol["default"] && symbol["default"]["type"],
-            MapSet.new()
-          )
-        )
-        |> Enum.map(fn type_module ->
-          %{
-            "from" => symbol["id"],
-            "to" => type_module,
-            "kind" => "references_named_type"
-          }
-        end)
-      end)
-
-    argument_type_relations =
-      action_argument_symbols
-      |> Enum.filter(&(&1["kind"] == "argument"))
-      |> Enum.flat_map(fn symbol ->
-        symbol["type"]
-        |> TypeTerms.collect_named_types(MapSet.new())
-        |> Enum.map(fn type_module ->
-          %{"from" => symbol["id"], "to" => type_module, "kind" => "references_named_type"}
-        end)
-      end)
-
     contains =
       Enum.map(
         section_symbols ++
@@ -227,15 +217,34 @@ defmodule Ash.Info.Manifest.Semantic do
         policy_symbols ++
         code_interface_symbols
 
+    # Every type_ref with a module anywhere in the document — typed slots,
+    # accepted/normalized inputs, returns, metadata, defaults, code-interface
+    # params/success/error — must have a types-table entry and a
+    # references_named_type relation (RFC section 4.1, review finding S12).
+    {named_type_relations, named_modules} =
+      Enum.map_reduce(symbols, MapSet.new(), fn symbol, acc ->
+        modules = TypeTerms.collect_named_types(symbol, MapSet.new())
+
+        relations =
+          Enum.map(modules, fn type_module ->
+            %{"from" => symbol["id"], "to" => type_module, "kind" => "references_named_type"}
+          end)
+
+        {relations, MapSet.union(acc, modules)}
+      end)
+
     relations =
       relations ++
         contains ++
-        field_relations ++
-        argument_type_relations ++
+        List.flatten(named_type_relations) ++
         code_interface_relations ++
         Enum.map(relationship_symbols, &elem(&1, 1))
 
-    types = named_type_table(symbols)
+    types =
+      named_modules
+      |> Enum.map(&TypeTerms.named_type_entry/1)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.sort_by(& &1["module"])
 
     {symbols, relations, types}
   end
@@ -272,18 +281,6 @@ defmodule Ash.Info.Manifest.Semantic do
       "kind" => "references_resource",
       "note" => "relationship #{Atom.to_string(rel.name)}"
     }
-  end
-
-  defp named_type_table(symbols) do
-    symbols
-    |> Enum.reduce(MapSet.new(), fn symbol, acc ->
-      symbol
-      |> Map.get("type", %{})
-      |> TypeTerms.collect_named_types(acc)
-    end)
-    |> Enum.map(&TypeTerms.named_type_entry/1)
-    |> Enum.reject(&is_nil/1)
-    |> Enum.sort_by(& &1["module"])
   end
 
   defp attributes(module, opts) do

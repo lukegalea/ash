@@ -35,6 +35,7 @@ defmodule Ash.Info.Manifest.Semantic.Fields do
       )
 
     filterable? = Map.get(attr, :filterable?, true)
+    sensitive? = Map.get(attr, :sensitive?, false)
 
     body =
       %{
@@ -49,12 +50,15 @@ defmodule Ash.Info.Manifest.Semantic.Fields do
         "sortable" => Map.get(attr, :sortable?, true),
         "has_default" => not is_nil(attr.default),
         "select_by_default" => Map.get(attr, :select_by_default?, true),
-        "default" => default_value(attr.default),
-        "constraints" => TypeTerms.sanitize_constraints(attr.constraints)
+        "default" => default_value(attr.default, sensitive?),
+        "constraints" => constraints_term(attr.constraints, sensitive?)
       }
       |> put_public_and_sensitive(attr)
       |> put_filter_lists(filterable?, resolved_type(attr), ctx)
 
+    # NOTE: every key must be in the body BEFORE build/7 — the digests are
+    # computed there, and post-hoc mutation would make the stored content
+    # hash unreproducible.
     build("attribute", attr.name, ["attributes"], attr, ctx, body)
   end
 
@@ -270,8 +274,19 @@ defmodule Ash.Info.Manifest.Semantic.Fields do
 
   @spec action_symbols(Ash.Resource.Actions.action(), ctx()) :: [map()]
   def action_symbols(action, ctx) do
-    action_symbol =
-      build("action", action.name, ["actions"], action, ctx, %{
+    # Entities without their own annotation (e.g. produced from
+    # `defaults [...]`) can still be credited to the module when the
+    # *section* carries this file's annotation.
+    ctx =
+      if is_nil(Spark.Dsl.Entity.anno(action)) and
+           not is_nil(Spark.Dsl.Extension.get_section_anno(ctx.module, [:actions])) do
+        %{ctx | opts: Keyword.put(ctx.opts, :section_declared?, true)}
+      else
+        ctx
+      end
+
+    body =
+      %{
         "action_type" => Atom.to_string(action.type),
         "primary" => Map.get(action, :primary?, false),
         "get" => Map.get(action, :get?, false),
@@ -284,9 +299,11 @@ defmodule Ash.Info.Manifest.Semantic.Fields do
         "returns" => returns(action, ctx),
         "pagination" => pagination(action),
         "transaction" => Map.get(action, :transaction?, true)
-      })
+      }
       |> put_public_and_sensitive(action)
       |> maybe_put_body("requires_atomic", Map.get(action, :require_atomic?))
+
+    action_symbol = build("action", action.name, ["actions"], action, ctx, body)
 
     [action_symbol | arguments(action, ctx)]
   end
@@ -300,7 +317,7 @@ defmodule Ash.Info.Manifest.Semantic.Fields do
       end
 
     Enum.map(args, fn arg ->
-      default = default_value(arg.default)
+      sensitive? = Map.get(arg, :sensitive?, false)
 
       body =
         %{
@@ -310,8 +327,8 @@ defmodule Ash.Info.Manifest.Semantic.Fields do
               Ash.Info.Manifest.Generator.TypeResolver.resolve(arg.type, arg.constraints || [])
             ),
           "allow_nil" => arg.allow_nil?,
-          "default" => default,
-          "constraints" => TypeTerms.sanitize_constraints(arg.constraints),
+          "default" => default_value(arg.default, sensitive?),
+          "constraints" => constraints_term(arg.constraints, sensitive?),
           "action_id" => symbol_id(ctx.module_string, ["actions"], Atom.to_string(action.name)),
           "required" => not arg.allow_nil? and is_nil(arg.default),
           "has_default" => not is_nil(arg.default)
@@ -391,9 +408,7 @@ defmodule Ash.Info.Manifest.Semantic.Fields do
   defp accepted_attribute_inputs(action, ctx, contract) do
     names = accept_names(action) || []
 
-    Enum.flat_map(names, fn name_string ->
-      name = String.to_existing_atom(name_string)
-
+    Enum.flat_map(names, fn name ->
       case Ash.Resource.Info.attribute(ctx.module, name) do
         nil ->
           []
@@ -406,12 +421,10 @@ defmodule Ash.Info.Manifest.Semantic.Fields do
             accepted_attribute_presence(action, attr, name)
 
           [
-            input_descriptor(name_string, attr, type, contract, allow_nil?, required?)
+            input_descriptor(name, attr, type, contract, allow_nil?, required?)
           ]
       end
     end)
-  rescue
-    ArgumentError -> []
   end
 
   defp accepted_attribute_presence(action, attr, name) do
@@ -479,61 +492,103 @@ defmodule Ash.Info.Manifest.Semantic.Fields do
     end
   end
 
-  defp returns(action, ctx) do
-    ok =
-      case action.type do
-        :create ->
-          resource_term(ctx)
+  @doc """
+  The `ok` arm of an action's return, shared with the code-interface
+  projection (RFC section 5.3): the resource struct (create/update), an
+  array of it or a `page` (read — a non-`get?` read returns a list, not a
+  record), `:ok`-only for destroy, or the declared generic-action return.
+  """
+  @spec return_ok_term(Ash.Resource.Actions.action(), ctx()) :: map()
+  def return_ok_term(action, ctx) do
+    case action.type do
+      :create ->
+        resource_term(ctx)
 
-        :update ->
-          resource_term(ctx)
+      :update ->
+        resource_term(ctx)
 
-        :destroy ->
-          %{"kind" => "literal", "name" => "Literal", "value" => "ok"}
+      :destroy ->
+        %{"kind" => "literal", "name" => "Literal", "value" => "ok"}
 
-        :read ->
-          if pagination(action) do
-            %{
-              "kind" => "page",
-              "name" => "Page",
-              "item_type" => resource_term(ctx),
-              "strategies" => page_strategies(action)
-            }
-          else
-            %{
-              "kind" => "array",
-              "name" => "Array",
-              "constraints" => %{},
-              "item_type" => resource_term(ctx)
-            }
-          end
+      :read ->
+        if pagination(action) do
+          %{
+            "kind" => "page",
+            "name" => "Page",
+            "item_type" => resource_term(ctx),
+            "strategies" => page_strategies(action)
+          }
+        else
+          %{
+            "kind" => "array",
+            "name" => "Array",
+            "constraints" => %{},
+            "item_type" => resource_term(ctx)
+          }
+        end
 
-        :action ->
-          case Map.get(action, :returns) do
-            nil ->
-              TypeTerms.dynamic_term("unconstrained", nil)
+      :action ->
+        case Map.get(action, :returns) do
+          nil ->
+            TypeTerms.dynamic_term("unconstrained", nil)
 
-            return_type ->
-              TypeTerms.to_term(
-                Ash.Info.Manifest.Generator.TypeResolver.resolve(
-                  return_type,
-                  Map.get(action, :constraints) || []
-                )
+          return_type ->
+            TypeTerms.to_term(
+              Ash.Info.Manifest.Generator.TypeResolver.resolve(
+                return_type,
+                Map.get(action, :constraints) || []
               )
-          end
-      end
+            )
+        end
+    end
+  end
 
+  @doc """
+  The `error` arm shared by action returns and code interfaces.
+
+  Actions can fail with more than `Ash.Error.Invalid` — authorization
+  failures (`Ash.Error.Forbidden`), framework and unknown errors, and
+  not-found on reads all surface as different error classes. A consumer
+  branching on a single declared error type would mishandle a forbidden, so
+  the arm is a union over the classes an action can actually return.
+  """
+  @spec error_term() :: map()
+  def error_term do
+    error_classes = [
+      {"Invalid", "Ash.Error.Invalid"},
+      {"Forbidden", "Ash.Error.Forbidden"},
+      {"Framework", "Ash.Error.Framework"},
+      {"Unknown", "Ash.Error.Unknown"},
+      {"NotFound", "Ash.Error.Query.NotFound"}
+    ]
+
+    %{
+      "kind" => "union",
+      "name" => "Union",
+      "module" => "Ash.Type.Union",
+      "constraints" => %{"error_classes" => true},
+      "members" =>
+        Enum.map(error_classes, fn {name, module} ->
+          %{
+            "name" => name,
+            "type" => %{
+              "kind" => "struct",
+              "name" => name,
+              "module" => "Ash.Type.Struct",
+              "instance_of" => module,
+              "constraints" => %{}
+            }
+          }
+        end)
+    }
+  end
+
+  defp returns(action, ctx) do
     %{
       "kind" => "result",
       "name" => "Result",
-      "ok" => ok,
-      "error" => %{
-        "kind" => "struct",
-        "name" => "Invalid",
-        "module" => "Ash.Type.Struct",
-        "instance_of" => "Ash.Error.Invalid",
-        "constraints" => %{}
-      }
+      "ok" => return_ok_term(action, ctx),
+      "error" => error_term()
     }
   end
 
@@ -603,6 +658,17 @@ defmodule Ash.Info.Manifest.Semantic.Fields do
     |> maybe_put_body("doc", Map.get(entity, :description))
   end
 
+  @doc """
+  The RFC section 8.7 redaction marker: for a `sensitive?: true` slot, the
+  type is emitted but the default and any literal are replaced with this
+  dynamic term. No `value_repr`, no literal — the value must appear nowhere
+  in the document.
+  """
+  @spec redacted_sensitive() :: map()
+  def redacted_sensitive do
+    %{"kind" => "dynamic", "name" => "Dynamic", "reason" => "redacted_sensitive"}
+  end
+
   defp put_filter_lists(body, filterable?, type, ctx) do
     if filterable? && ctx.capabilities do
       {operators, functions} = OperatorResolver.resolve(type, ctx.capabilities, ctx.data_layer)
@@ -638,21 +704,42 @@ defmodule Ash.Info.Manifest.Semantic.Fields do
     Ash.Info.Manifest.Generator.TypeResolver.resolve(attr.type, attr.constraints || [])
   end
 
-  defp default_value(nil), do: nil
+  # RFC section 8.7: a sensitive? slot is value-redacted — the type is
+  # emitted, the default (and any literal) is replaced with the
+  # redacted_sensitive dynamic term.
+  defp default_value(_default, true) do
+    %{"type" => redacted_sensitive()}
+  end
 
-  defp default_value(default) when is_function(default) do
+  defp default_value(nil, false), do: nil
+
+  defp default_value(default, false) when is_function(default) do
     # RFC section 8.1: a captured function default is never serialized as a
     # value; it is a dynamic term with a span pointing at the source.
     %{"type" => TypeTerms.dynamic_term("anonymous_function", default)}
   end
 
-  defp default_value(default) do
+  defp default_value(default, false) do
     %{
       "value_repr" => TypeTerms.bounded_inspect(default),
       "type" => literal_term(default)
     }
   end
 
+  # Constraints of a sensitive slot are redacted too: their values can carry
+  # the secret (e.g. a generated default or a match against it).
+  defp constraints_term(_constraints, true) do
+    %{"redacted" => redacted_sensitive()}
+  end
+
+  defp constraints_term(constraints, false) do
+    TypeTerms.sanitize_constraints(constraints)
+  end
+
+  # Literal values are rendered so that both the document (Jason) and the
+  # canonical hasher agree, and so that nothing prohibited by RFC section 8
+  # survives: structs, tuples, lists and floats become their Elixir source
+  # string. Only JSON-native scalars keep their JSON value.
   defp literal_term(value) when is_float(value) do
     # RFC section 7.2 rule 4: floats carry their Elixir source string.
     %{"kind" => "literal", "name" => "Literal", "value" => inspect(value)}
@@ -662,15 +749,15 @@ defmodule Ash.Info.Manifest.Semantic.Fields do
     %{"kind" => "literal", "name" => "Literal", "value" => Atom.to_string(value)}
   end
 
-  defp literal_term(value) when is_tuple(value) do
-    %{"kind" => "literal", "name" => "Literal", "value" => TypeTerms.bounded_inspect(value)}
+  defp literal_term(value) when is_binary(value) or is_integer(value) or is_boolean(value) do
+    %{"kind" => "literal", "name" => "Literal", "value" => value}
   end
 
-  defp literal_term(value) when is_list(value) do
+  defp literal_term(value) do
+    # Structs (Decimal, Date, ...), tuples, lists: RFC section 8.6 forbids
+    # opaque struct internals — carry the Elixir source representation.
     %{"kind" => "literal", "name" => "Literal", "value" => TypeTerms.bounded_inspect(value)}
   end
-
-  defp literal_term(value), do: %{"kind" => "literal", "name" => "Literal", "value" => value}
 
   defp ash_type_string(type) when is_atom(type) and not is_boolean(type) do
     case Ash.Type.get_type(type) do
@@ -679,7 +766,9 @@ defmodule Ash.Info.Manifest.Semantic.Fields do
     end
   end
 
-  defp ash_type_string({:array, inner}), do: %{"kind" => "array", "of" => ash_type_string(inner)}
+  # The schema types `ash_type` as a string (module name or atom shorthand).
+  # Array types render in their source form.
+  defp ash_type_string({:array, inner}), do: "{:array, " <> ash_type_string(inner) <> "}"
   defp ash_type_string(other), do: TypeTerms.bounded_inspect(other)
 
   defp module_string(nil), do: nil

@@ -62,6 +62,44 @@ defmodule Ash.Test.SemanticManifest.Project do
       default []
       public? true
     end
+
+    # S1 regression fixture: non-Enumerable struct literals as defaults
+    attribute :ratio, :decimal do
+      default Decimal.new("1.5")
+      public? true
+    end
+
+    attribute :started_on, :date do
+      default ~D[2024-01-01]
+      public? true
+    end
+
+    # S2 regression fixture: the secret must appear nowhere in the document
+    attribute :api_key, :string do
+      allow_nil? false
+      default "sk-live-DO-NOT-LEAK"
+      public? true
+      sensitive? true
+    end
+
+    # S6 regression fixtures: composite accepted surfaces
+    attribute :statuses, {:array, Ash.Test.SemanticManifest.Types.Status} do
+      default []
+      public? true
+    end
+
+    attribute :settings, :map do
+      public? true
+
+      constraints fields: [
+                    theme: [type: :string],
+                    retries: [type: :integer, constraints: [min: 0]]
+                  ]
+    end
+
+    attribute :note, Ash.Test.SemanticManifest.EmbeddedNote do
+      public? true
+    end
   end
 
   relationships do
@@ -103,6 +141,21 @@ defmodule Ash.Test.SemanticManifest.Project do
       get_by :id
     end
 
+    # S7 regression fixture: a non-get? read returns a list, not a record
+    read :list do
+      prepare build(sort: [name: :asc])
+    end
+
+    # S7 regression fixture: a paginated read returns a page
+    read :paginated do
+      pagination offset?: true,
+                 keyset?: false,
+                 countable: true,
+                 required?: false,
+                 default_limit: 10,
+                 max_page_size: 50
+    end
+
     create :create do
       primary? true
 
@@ -116,6 +169,12 @@ defmodule Ash.Test.SemanticManifest.Project do
         allow_nil? true
         default :calm
         constraints one_of: [:calm, :excited]
+      end
+
+      argument :webhook_secret, :string do
+        allow_nil? true
+        default "whsec-ALSO-DO-NOT-LEAK"
+        sensitive? true
       end
 
       change set_attribute(:status, :active)
@@ -142,5 +201,9 @@ defmodule Ash.Test.SemanticManifest.Project do
     define :create, args: []
     define :create_with_note, action: :create, args: [:initial_note]
     define :get_by_id, action: :read, get_by: [:id]
+
+    # S7 regression fixtures
+    define :list_projects, action: :list
+    define :list_paginated, action: :paginated
   end
 end

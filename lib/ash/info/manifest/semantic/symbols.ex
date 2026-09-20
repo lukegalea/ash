@@ -65,34 +65,50 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
   def build_symbol(kind, name, dsl_path, anno, props_anno, ctx, body) do
     name_or_ordinal = name_or_ordinal(name, body)
 
+    provenance_opts =
+      ctx.opts
+      |> Keyword.take([:spans_available?, :section_declared?])
+
     %{
       "id" => symbol_id(ctx.module_string, dsl_path, name_or_ordinal),
       "kind" => kind,
-      "name" => if(is_nil(name), do: nil, else: Atom.to_string(name)),
+      "name" => if(is_nil(name), do: nil, else: name_or_ordinal(name, body)),
       "dsl_path" => dsl_path
     }
     |> Map.merge(body)
     |> Map.put("span", Spans.from_anno(anno, []))
     |> Map.put("property_spans", Spans.property_spans(props_anno, []))
-    |> Map.put("provenance", Provenance.for_entity(anno, ctx.module_file))
+    |> Map.put("provenance", Provenance.for_entity(anno, ctx.module_file, provenance_opts))
     |> Map.put("id_stability", if(is_nil(name), do: "ordinal", else: "named"))
-    |> finalize(name_or_ordinal)
+    |> finalize(nil)
   end
 
   defp name_or_ordinal(nil, %{"ordinal" => ordinal}) when is_integer(ordinal),
     do: Integer.to_string(ordinal)
 
   defp name_or_ordinal(nil, _body), do: nil
+  defp name_or_ordinal(name, _body) when is_binary(name), do: name
   defp name_or_ordinal(name, _body), do: Atom.to_string(name)
 
-  defp finalize(symbol, name_or_ordinal) do
+  defp finalize(symbol, name_or_ordinal_override) do
     ordinal? = symbol["id_stability"] == "ordinal"
 
     identity_name =
-      cond do
-        ordinal? and symbol["ordinal"] != nil -> Integer.to_string(symbol["ordinal"])
-        name_or_ordinal != nil -> name_or_ordinal
-        true -> symbol["id"] |> String.split("/") |> List.last()
+      if ordinal? and symbol["ordinal"] != nil do
+        Integer.to_string(symbol["ordinal"])
+      else
+        base =
+          name_or_ordinal_override || symbol["name"] ||
+            symbol["id"] |> String.split("/") |> List.last()
+
+        # code-interface identities include the arity, matching the id
+        case symbol["arity"] do
+          arity when is_integer(arity) and is_binary(base) ->
+            base <> "/" <> Integer.to_string(arity)
+
+          _ ->
+            base
+        end
       end
 
     symbol
@@ -117,8 +133,32 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
   defp shape_payload(symbol),
     do: Map.drop(symbol, ["id", "name", "hashes", "span", "property_spans", "provenance"])
 
-  defp content_payload(symbol),
-    do: Map.drop(symbol, ["hashes", "span", "property_spans"])
+  # RFC section 4.4: content is the whole symbol minus `hashes` and minus
+  # spans — "did anything semantic change?". Provenance is semantic, but its
+  # embedded *spans* are not: `Provenance.for_entity/3` anchors every
+  # `declared` step with a full span, and letting that reach the digest would
+  # make `hashes.content` change when a declaration merely moves down a file.
+  # The payload therefore carries the provenance *steps* (stage / by /
+  # inferred / note) with their spans stripped.
+  @doc """
+  Re-derives the `content` digest of an assembled symbol map (public so that
+  tests and consumers can verify the span-independence property: shifting a
+  symbol's `span`, `property_spans` or `provenance[].span` and re-running
+  `remap_hashes/1` must not change it).
+  """
+  def content_digest(symbol), do: Canonical.digest(content_payload(symbol))
+
+  defp content_payload(symbol) do
+    symbol
+    |> Map.drop(["hashes", "span", "property_spans"])
+    |> Map.update("provenance", [], &strip_step_spans/1)
+  end
+
+  defp strip_step_spans(steps) when is_list(steps) do
+    Enum.map(steps, &Map.drop(&1, ["span"]))
+  end
+
+  defp strip_step_spans(other), do: other
 
   # --- resource symbol --------------------------------------------------------
 
@@ -175,7 +215,7 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
       }
       |> Map.merge(body)
       |> Map.put("id_stability", "named")
-      |> finalize("resource")
+      |> finalize(nil)
 
     relation = %{
       "from" => symbol["id"],
@@ -317,7 +357,7 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
 
     build_symbol("policy", nil, dsl_path, anno, nil, ctx, body)
     |> Map.put("ordinal", ordinal)
-    |> finalize(Integer.to_string(ordinal))
+    |> finalize(nil)
   end
 
   defp entity_anno(%_{__spark_metadata__: _} = entity), do: Spark.Dsl.Entity.anno(entity)
@@ -423,16 +463,15 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
   defp key_name(k) when is_binary(k), do: k
   defp key_name(k), do: inspect(k)
 
-  defp plain_value(value) when is_function(value), do: TypeTerms.bounded_inspect(value)
-  defp plain_value(value) when is_atom(value) and not is_boolean(value), do: Atom.to_string(value)
+  # A single sanitizer for plain-data option values: TypeTerms.sanitize_plain/1
+  # implements the RFC section 8 prohibitions (functions, pids, regexes,
+  # structs, floats) and section 7.2's atom/float rendering. Keeping one copy
+  # avoids the divergence that leaked raw Date/Decimal structs into
+  # opts_repr.
+  defp plain_value(value) when is_tuple(value) or is_struct(value),
+    do: TypeTerms.bounded_inspect(value)
 
-  defp plain_value(%module{} = value)
-       when module not in [Date, Time, DateTime, NaiveDateTime, Decimal],
-       do: TypeTerms.bounded_inspect(value)
-
-  defp plain_value(value) when is_tuple(value), do: TypeTerms.bounded_inspect(value)
-  defp plain_value(value) when is_list(value), do: Enum.map(value, &plain_value/1)
-  defp plain_value(value), do: value
+  defp plain_value(value), do: TypeTerms.sanitize_plain(value)
 
   # --- code interface symbols ---------------------------------------------------
 
@@ -503,14 +542,27 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
   end
 
   defp interface_symbol(ctx, interface, action, common_args, predicate?, variant_kind) do
+    # Function names are built as binaries throughout: RFC section 8.3 forbids
+    # the emitter from minting atoms (String.to_atom on generated names), and
+    # nothing downstream needs them as atoms.
     {function_name, arity, raising, variant} =
       case variant_kind do
         :action ->
-          name = if predicate?, do: predicate_base(interface.name), else: interface.name
+          name =
+            if predicate?,
+              do: predicate_base(interface.name),
+              else: Atom.to_string(interface.name)
+
           {name, length(common_args) + 2, false, "action"}
 
         :action_bang ->
-          name = if predicate?, do: interface.name, else: :"#{interface.name}!"
+          name =
+            if predicate? do
+              Atom.to_string(interface.name)
+            else
+              Atom.to_string(interface.name) <> "!"
+            end
+
           {name, length(common_args) + 2, true, "action_bang"}
 
         :subject ->
@@ -520,7 +572,7 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
     body =
       %{
         "target_module" => ctx.module_string,
-        "function_name" => Atom.to_string(function_name),
+        "function_name" => function_name,
         "arity" => arity,
         "variant" => variant,
         "raising" => raising,
@@ -536,7 +588,7 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
           names -> Enum.map(List.wrap(names), &Atom.to_string/1)
         end
       )
-      |> success_error_terms(variant_kind, ctx)
+      |> success_error_terms(variant_kind, ctx, action)
 
     anno = Spark.Dsl.Entity.anno(interface)
     props = entity_props_anno(interface)
@@ -548,7 +600,7 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
       symbol_id(
         ctx.module_string,
         ["code_interface"],
-        Atom.to_string(function_name) <> "/" <> Integer.to_string(arity)
+        function_name <> "/" <> Integer.to_string(arity)
       )
 
     build_symbol(
@@ -565,13 +617,11 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
       "provenance",
       Provenance.generated_code(base_chain, "Ash.CodeInterface", @interface_note)
     )
-    |> finalize(Atom.to_string(function_name) <> "/" <> Integer.to_string(arity))
+    |> finalize(nil)
   end
 
   defp predicate_base(name) do
-    name |> to_string() |> String.trim_trailing("?") |> String.to_existing_atom()
-  rescue
-    _ -> name |> to_string() |> String.trim_trailing("?") |> String.to_atom()
+    name |> to_string() |> String.trim_trailing("?")
   end
 
   # Ash.CodeInterface derives `#{subject}_to_#{name}` where the subject is
@@ -579,13 +629,13 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
   defp subject_to_name(interface, action) do
     subject =
       case action && action.type do
-        :read -> :query
-        :update -> :changeset
-        :destroy -> :changeset
-        _ -> :input
+        :read -> "query"
+        :update -> "changeset"
+        :destroy -> "changeset"
+        _ -> "input"
       end
 
-    :"#{subject}_to_#{interface.name}"
+    subject <> "_to_" <> Atom.to_string(interface.name)
   end
 
   defp action_ref(ctx, _interface, nil) do
@@ -713,13 +763,26 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
     }
   end
 
-  defp success_error_terms(body, :action_bang, ctx) do
+  # RFC section 5.3: the code-interface return mirrors the action's return —
+  # routed through the same projection as the action symbol so a paginated or
+  # list read documents `{:ok, page}` / `{:ok, [resource]}`, not
+  # `{:ok, resource}`. Bang variants raise on error, so their success is the
+  # bare `ok` value with the error arm carried by `raising: true`.
+  #
+  # Subject variants (`input_to_create/2` etc.) build and return the subject
+  # itself — an `%Ash.ActionInput{}`, `%Ash.Changeset{}` or `%Ash.Query{}` —
+  # never a result tuple; failures raise.
+  defp success_error_terms(body, :action_bang, ctx, action) do
     body
-    |> Map.put("success", resource_term(ctx))
+    |> Map.put("success", Fields.return_ok_term(action, ctx))
     |> Map.put("error", TypeTerms.dynamic_term("raises_on_error", nil))
   end
 
-  defp success_error_terms(body, variant, ctx) when variant in [:action, :subject] do
+  defp success_error_terms(body, :subject, ctx, action) do
+    Map.put(body, "success", subject_term(action, ctx))
+  end
+
+  defp success_error_terms(body, variant, ctx, action) when variant in [:action] do
     Map.merge(body, %{
       "success" => %{
         "kind" => "tuple",
@@ -737,7 +800,7 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
             },
             "allow_nil" => false
           },
-          %{"name" => "value", "type" => resource_term(ctx), "allow_nil" => false}
+          %{"name" => "value", "type" => Fields.return_ok_term(action, ctx), "allow_nil" => false}
         ]
       },
       "error" => %{
@@ -756,30 +819,28 @@ defmodule Ash.Info.Manifest.Semantic.Symbols do
             },
             "allow_nil" => false
           },
-          %{
-            "name" => "value",
-            "type" => %{
-              "kind" => "struct",
-              "name" => "Invalid",
-              "module" => "Ash.Type.Struct",
-              "instance_of" => "Ash.Error.Invalid",
-              "constraints" => %{}
-            },
-            "allow_nil" => false
-          }
+          %{"name" => "value", "type" => Fields.error_term(), "allow_nil" => false}
         ]
       }
     })
   end
 
-  defp success_error_terms(body, _variant, _ctx), do: body
+  defp success_error_terms(body, _variant, _ctx, _action), do: body
 
-  defp resource_term(ctx) do
+  defp subject_term(action, _ctx) do
+    module =
+      case action && action.type do
+        :read -> "Ash.Query"
+        :update -> "Ash.Changeset"
+        :destroy -> "Ash.Changeset"
+        _ -> "Ash.ActionInput"
+      end
+
     %{
-      "kind" => "resource",
-      "name" => ctx.module_string |> String.split(".") |> List.last(),
-      "module" => ctx.module_string,
-      "resource_module" => ctx.module_string,
+      "kind" => "struct",
+      "name" => module |> String.split(".") |> List.last(),
+      "module" => "Ash.Type.Struct",
+      "instance_of" => module,
       "constraints" => %{}
     }
   end

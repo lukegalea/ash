@@ -153,6 +153,12 @@ defmodule Ash.Test.Support.SemanticSchemaCheck do
   defp named_types(errors, types) when is_list(types) do
     Enum.reduce(types, errors, fn type, errors ->
       errors = type_term(errors, type, "namedType")
+
+      errors =
+        if is_binary(type["module"]),
+          do: errors,
+          else: ["namedType.module must be a string, got #{inspect(type["module"])}" | errors]
+
       module_name(errors, type["module"], "namedType.module")
     end)
   end
@@ -276,6 +282,8 @@ defmodule Ash.Test.Support.SemanticSchemaCheck do
   defp type_term(errors, nil, _ctx), do: errors
 
   defp type_term(errors, type, ctx) when is_map(type) and not is_struct(type) do
+    errors = string(errors, type["name"], ctx <> ".name")
+
     errors =
       case type["kind"] do
         "dynamic" ->
@@ -410,6 +418,7 @@ defmodule Ash.Test.Support.SemanticSchemaCheck do
   defp kind_symbol(symbol, "attribute", errors) do
     errors
     |> extra(symbol, @base_keys ++ attribute_body(), "symbol(attribute)")
+    |> string(symbol["ash_type"], "attribute.ash_type")
     |> typed_slot(symbol["type"], "attribute.type")
   end
 
@@ -442,6 +451,7 @@ defmodule Ash.Test.Support.SemanticSchemaCheck do
   defp kind_symbol(symbol, "argument", errors) do
     errors
     |> extra(symbol, @base_keys ++ argument_body(), "symbol(argument)")
+    |> string(symbol["ash_type"], "argument.ash_type")
     |> typed_slot(symbol["type"], "argument.type")
   end
 
@@ -461,6 +471,7 @@ defmodule Ash.Test.Support.SemanticSchemaCheck do
     errors
     |> require(symbol, ~w(type calculation_kind), "symbol(calculation)")
     |> extra(symbol, @base_keys ++ calculation_body(), "symbol(calculation)")
+    |> string(symbol["ash_type"], "calculation.ash_type")
     |> typed_slot(symbol["type"], "calculation.type")
     |> then(fn errors ->
       if symbol["calculation_kind"] in ~w(expression module),
@@ -473,6 +484,7 @@ defmodule Ash.Test.Support.SemanticSchemaCheck do
     errors
     |> require(symbol, ~w(aggregate_kind), "symbol(aggregate)")
     |> extra(symbol, @base_keys ++ aggregate_body(), "symbol(aggregate)")
+    |> string_or_nil(symbol["ash_type"], "aggregate.ash_type")
     |> typed_slot(symbol["type"], "aggregate.type")
   end
 

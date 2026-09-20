@@ -29,8 +29,11 @@ defmodule Ash.Info.Manifest.Semantic.Canonical do
 
   Accepts only the value shapes a conforming semantic manifest contains:
   string-keyed maps, lists, binaries, integers, booleans, nil and atoms.
-  Anything else is rendered with `inspect/1` so hashing never crashes; a
-  conforming document should not contain such terms.
+  Structs are never valid document values (RFC section 8.6: no opaque struct
+  internals), so a struct reaching the hasher is an emitter bug — but the
+  hash stays total (and matches how the emitter stringifies the value) by
+  rendering it with bounded `inspect/1` instead of crashing on a missing
+  Enumerable protocol.
   """
   @spec encode(term()) :: String.t()
   def encode(term), do: IO.iodata_to_binary(encode_term(term))
@@ -53,13 +56,21 @@ defmodule Ash.Info.Manifest.Semantic.Canonical do
     "sha256:" <> binary_part(Base.encode16(:crypto.hash(:sha256, bytes), case: :lower), 0, 32)
   end
 
-  defp encode_term(%{} = map) do
+  defp encode_term(%{} = map) when not is_struct(map) do
     entries =
       map
       |> Enum.map(fn {k, v} -> {encode_key(k), encode_term(v)} end)
       |> Enum.sort_by(fn {k, _} -> k end)
 
     [?{, Enum.map_intersperse(entries, ?,, fn {k, v} -> [encode_string(k), ?:, v] end), ?}]
+  end
+
+  # RFC section 8.6: opaque struct internals must never be serialized as
+  # objects. Non-Enumerable structs (Decimal, Date, ...) crashed here before;
+  # they render as their bounded inspect, exactly as the emitter stringifies
+  # them, so hashes.manifest stays verifiable through Jason round-trips.
+  defp encode_term(%_{} = struct) do
+    encode_string(inspect_string(struct))
   end
 
   defp encode_term(list) when is_list(list) do
@@ -84,6 +95,12 @@ defmodule Ash.Info.Manifest.Semantic.Canonical do
 
   # Jason is already a dependency and handles JSON string escaping correctly.
   defp encode_string(binary) when is_binary(binary), do: Jason.encode!(binary)
+
+  defp inspect_string(term) do
+    term
+    |> inspect(limit: 10, printable_limit: 200)
+    |> String.slice(0, 400)
+  end
 
   defp encode_key(key) when is_binary(key), do: key
   defp encode_key(key) when is_atom(key), do: Atom.to_string(key)

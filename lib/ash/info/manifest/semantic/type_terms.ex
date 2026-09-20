@@ -56,36 +56,61 @@ defmodule Ash.Info.Manifest.Semantic.TypeTerms do
   The accepted (pre-cast, `Ash.Type.cast_input/2` domain) term for a
   normalized term, per RFC section 5.3.
 
-  Only widens where Ash's casting genuinely accepts a wider surface:
+  Widens where Ash's casting genuinely accepts a wider surface:
 
-    * enums (`Ash.Type.Enum` or `:atom` with `one_of`) accept the atom form,
-      the exact string form, and a case-insensitive string form
-      (`ash lib/ash/type/enum.ex`);
+    * enums (`Ash.Type.Enum` or `:atom` with `one_of`) accept the atom form
+      plus a **case-insensitive string form** (`ash lib/ash/type/enum.ex`
+      `match/1` downcases both sides) — the string arm is therefore an
+      unconstrained `string` carrying the case-insensitive set as advisory
+      `case_insensitive_one_of` constraints, never a closed `one_of` the
+      runtime does not enforce. When the enum module overrides `match/1`
+      (e.g. value aliases), no static projection can see the full surface,
+      so the atom arm widens to `dynamic(reason: "enum_cast")` as well;
     * UUIDs accept a canonical string or a raw 16-byte binary;
     * named `Ash.Type.NewType` subtypes accept their unwrapped subtype's
-      surface.
+      *accepted* surface (a NewType over an enum keeps the string form);
+    * composites recurse: `array` widens its `item_type`, `map`/`keyword`
+      gain `open: true` and string-key tolerance, `union` widens its
+      `members`, `tuple` its `element_types` — `cast_input/2` accepts string
+      keys and casts element-wise, so per-child widening propagates.
 
-  Everything else: the normalized term *is* the accepted term (never narrow).
+  RFC section 5.3 is normative: an emitter must never narrow. Where the
+  pre-cast surface cannot be proven statically, the wider term (or
+  `dynamic`) is emitted.
   """
   @spec accepted_term(map() | nil) :: map() | nil
   def accepted_term(nil), do: nil
 
   def accepted_term(%{"kind" => "enum", "values" => values} = term) when is_list(values) do
-    string_values = Enum.map(values, &to_string/1)
+    ci_values = Enum.map(values, &to_string/1)
 
-    union(term, %{
-      "members" => [
-        enum_member("atom_form", %{
+    atom_form =
+      if enum_match_overridden?(term) do
+        dynamic("enum_cast", %{
+          values: values,
+          note: "match/1 is overridden; the cast surface is not statically visible"
+        })
+      else
+        %{
           "kind" => "literal_union",
           "name" => "LiteralUnion",
           "values" => values,
           "constraints" => %{}
-        }),
+        }
+      end
+
+    union(term, %{
+      "members" => [
+        enum_member("atom_form", atom_form),
         enum_member("string_form", %{
           "kind" => "string",
           "name" => "String",
           "module" => "Ash.Type.String",
-          "constraints" => %{"one_of" => string_values}
+          "constraints" => %{
+            "case_insensitive_one_of" => ci_values,
+            "note" =>
+              "Ash.Type.Enum match/1 compares case-insensitively; the accepted surface is any string whose downcased form matches"
+          }
         })
       ]
     })
@@ -98,18 +123,23 @@ defmodule Ash.Info.Manifest.Semantic.TypeTerms do
         accepted_term(%{
           "kind" => "enum",
           "name" => term["name"],
-          "values" => enum_values(module)
+          "values" => enum_values(module),
+          "constraints" => %{"enum_module" => module}
         })
 
       new_type_module?(module) ->
+        # A NewType casts like its subtype, so the accepted surface is the
+        # *accepted* term of the unwrapped type — recursively, so a NewType
+        # over an enum keeps the string form.
         {unwrapped, constraints} = TypeResolver.unwrap_new_type(safe_atom(module), [])
 
         unwrapped
         |> TypeResolver.resolve(unwrapped_constraints(unwrapped, constraints))
         |> to_term()
+        |> accepted_term()
 
       true ->
-        term
+        recurse_accepted(term)
     end
   end
 
@@ -127,7 +157,134 @@ defmodule Ash.Info.Manifest.Semantic.TypeTerms do
     })
   end
 
+  # Composite containers recurse (S6): a cast accepts string keys and casts
+  # element-wise, so the accepted term is the container with each child
+  # widened and the container opened where casting is permissive.
+  def accepted_term(%{"kind" => kind} = term)
+      when kind in ["array", "map", "keyword", "union", "tuple"] do
+    term
+    |> recurse_accepted()
+    |> then(fn term ->
+      if kind in ["map", "keyword"] do
+        term
+        |> Map.put("open", true)
+        |> Map.update("fields", [], &open_field_descriptors/1)
+      else
+        term
+      end
+    end)
+  end
+
+  # Embedded resources and typed structs cast from plain maps with atom or
+  # string keys. Without proving the full embedded surface statically, the
+  # accepted term is the open map — wider, never narrower (RFC 5.3).
+  def accepted_term(%{"kind" => kind} = term)
+      when kind in ["embedded_resource", "resource", "struct"] do
+    fields =
+      term
+      |> Map.get("fields", [])
+      |> open_field_descriptors()
+
+    %{
+      "kind" => "map",
+      "name" => "Map",
+      "module" => "Ash.Type.Map",
+      "constraints" => %{
+        "original_kind" => kind,
+        "module" => term["module"],
+        "note" => "embedded/struct input casts from a map with atom or string keys"
+      },
+      "open" => true,
+      "fields" => fields
+    }
+  end
+
   def accepted_term(term), do: term
+
+  # Per-child widening for the composite kinds.
+  defp recurse_accepted(%{"kind" => "array"} = term) do
+    Map.update(term, "item_type", nil, fn item -> accepted_term(item) || item end)
+  end
+
+  defp recurse_accepted(%{"kind" => "union"} = term) do
+    Map.update(term, "members", [], fn members ->
+      Enum.map(members, fn member ->
+        Map.update(member, "type", nil, fn type -> accepted_term(type) || type end)
+      end)
+    end)
+  end
+
+  defp recurse_accepted(%{"kind" => "tuple"} = term) do
+    Map.update(term, "element_types", [], fn elements ->
+      Enum.map(elements, fn element ->
+        Map.update(element, "type", nil, fn type -> accepted_term(type) || type end)
+      end)
+    end)
+  end
+
+  defp recurse_accepted(%{"kind" => "map"} = term) do
+    Map.update(term, "fields", [], fn fields ->
+      Enum.map(fields, fn field ->
+        Map.update(field, "type", nil, fn type -> accepted_term(type) || type end)
+      end)
+    end)
+  end
+
+  defp recurse_accepted(%{"kind" => "keyword"} = term) do
+    Map.update(term, "fields", [], fn fields ->
+      Enum.map(fields, fn field ->
+        Map.update(field, "type", nil, fn type -> accepted_term(type) || type end)
+      end)
+    end)
+  end
+
+  defp recurse_accepted(term), do: term
+
+  # Accepted map/keyword entries tolerate atom-or-string keys at the cast
+  # boundary, and key presence is optional unless proven otherwise.
+  defp open_field_descriptors(fields) when is_list(fields) do
+    Enum.map(fields, fn field ->
+      field
+      |> Map.put("name_repr", "atom_or_string")
+      |> Map.put("required", false)
+    end)
+  end
+
+  defp open_field_descriptors(other), do: other
+
+  # Is `match/1` overridden on this enum module? The generated default is
+  # exhaustive and returns an error tuple for unknown values. A *widening*
+  # override returns {:ok, _} for a value outside `values/0`; a
+  # non-exhaustive override raises FunctionClauseError where the default
+  # would return an error. Either observation means the cast surface is not
+  # statically visible, so the emitter must widen (RFC 5.3).
+  defp enum_match_overridden?(%{"constraints" => %{"enum_module" => module}})
+       when is_binary(module) do
+    case safe_atom(module) do
+      atom when is_atom(atom) ->
+        probe = :__ash_semantic_manifest_cast_probe__
+
+        try do
+          case atom.match(probe) do
+            # The generated default is exhaustive and can only return :error
+            # for a value outside values/0 — an {:ok, _} means a widening
+            # override the emitter cannot see through.
+            {:ok, _} -> true
+            _ -> false
+          end
+        rescue
+          # A non-exhaustive override raises where the default would return
+          # :error; its alias clauses are invisible to static projection.
+          FunctionClauseError -> true
+          _ -> false
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  defp enum_match_overridden?(_term), do: false
 
   @doc """
   Builds the two contracts of a typed slot (RFC section 5.1):
@@ -176,14 +333,14 @@ defmodule Ash.Info.Manifest.Semantic.TypeTerms do
   # --- internals ------------------------------------------------------------
 
   defp union(original_term, extra) do
+    constraints = Map.get(original_term, "constraints") || %{}
+
     original_term
     |> Map.merge(extra)
     |> Map.put("kind", "union")
     |> Map.put("name", "Union")
     |> Map.put("module", "Ash.Type.Union")
-    |> Map.update("constraints", %{}, fn c ->
-      Map.put(c || %{}, "original_kind", original_term["kind"])
-    end)
+    |> Map.put("constraints", Map.put(constraints, "original_kind", original_term["kind"]))
   end
 
   defp enum_member(name, type) do
@@ -268,10 +425,16 @@ defmodule Ash.Info.Manifest.Semantic.TypeTerms do
     bounded_inspect(value)
   end
 
-  defp sanitize_value(%{} = map) when is_map(map) do
+  defp sanitize_value(%{} = map) when not is_struct(map) do
     map
     |> Enum.map(fn {k, v} -> {value_key(k), sanitize_value(v)} end)
     |> Map.new()
+  end
+
+  defp sanitize_value(%_{} = value) do
+    # RFC section 8.6: any struct whose internal representation is private
+    # gets the dynamic rendering, never its raw map shape.
+    dynamic("opaque_struct", value)
   end
 
   defp sanitize_value(list) when is_list(list), do: Enum.map(list, &sanitize_value/1)
@@ -291,6 +454,14 @@ defmodule Ash.Info.Manifest.Semantic.TypeTerms do
   defp sanitize_value(other), do: dynamic("unsupported_option_type", other)
 
   defp dynamic(reason, value), do: dynamic_term(reason, value)
+
+  @doc """
+  Sanitizes an arbitrary plain-data option value for the document: RFC
+  section 8 prohibitions become `dynamic` nodes, atoms render without the
+  colon, floats carry their Elixir source string. The single copy of this
+  responsibility — policy check opts and section options both route here.
+  """
+  def sanitize_plain(value), do: sanitize_value(value)
 
   @doc false
   def bounded_inspect(value) do
