@@ -12,11 +12,22 @@ defmodule DialyzerFixtures.CallsClean do
     _ = DialyzerFixtures.Thing.create!(%{name: "b", kind: :gadget, count: 2, labels: ["x"]}, [])
 
     _ =
-      DialyzerFixtures.Domain.register_thing(%{name: "c", kind: :widget, count: 1}, [
+      DialyzerFixtures.Domain.register_thing(%{name: "c", kind: :widget, count: 1},
         labels: ["y"]
-      ])
+      )
 
     _ = DialyzerFixtures.Thing.bump(thing, %{count: 3}, [])
+
+    # accepted belongs_to FK input: must typecheck against the closed map
+    _ =
+      DialyzerFixtures.Thing.create!(
+        %{
+          name: "d",
+          kind: :widget,
+          parent_id: "00000000-0000-0000-0000-000000000000"
+        },
+        []
+      )
 
     _ = DialyzerFixtures.Thing.describe!("a-name", [])
 

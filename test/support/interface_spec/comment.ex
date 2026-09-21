@@ -6,6 +6,11 @@ defmodule Ash.Test.InterfaceSpec.Comment do
   @moduledoc """
   Companion fixture exposing an interface named `create` so that the domain
   host must disambiguate the generated named input type from Post's.
+
+  Also exercises accepted `belongs_to` foreign-key inputs: an optional FK with
+  the default `:uuid` attribute type (`post_id`), a required FK with an
+  `attribute_type` override (`author_id`, `:integer`), the same FK accepted on
+  an update action, and an FK passed positionally via interface args.
   """
   use Ash.Resource,
     domain: Ash.Test.InterfaceSpec.Domain,
@@ -25,14 +30,32 @@ defmodule Ash.Test.InterfaceSpec.Comment do
     end
   end
 
+  relationships do
+    # optional FK with the default :uuid attribute type → `post_id`
+    belongs_to :post, Ash.Test.InterfaceSpec.Post
+
+    # required FK with an attribute-type override → `author_id` (:integer)
+    belongs_to :author, Ash.Test.InterfaceSpec.Author do
+      attribute_type :integer
+      allow_nil? false
+    end
+  end
+
   actions do
-    default_accept [:body]
     defaults [:read]
 
-    create :create
+    create :create do
+      accept [:body, :post_id, :author_id]
+    end
+
+    update :retarget do
+      accept [:post_id]
+    end
   end
 
   code_interface do
     define :create
+    define :retarget
+    define :repost, action: :retarget, args: [:post_id]
   end
 end

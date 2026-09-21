@@ -133,6 +133,51 @@ defmodule Ash.Test.CodeInterfaceSpecGeneratorTest do
     end
   end
 
+  describe "belongs_to foreign-key inputs" do
+    test "accepted FK keys appear in the create input type" do
+      # Comment's resource-level `define :create` generates `create_input`
+      # (the domain-level `define :comment` generates `comment_input` on the
+      # domain host instead)
+      type = fetch_type(@comment, :create_input)
+
+      # belongs_to :post → optional(:post_id) => String.t() (default :uuid type)
+      assert {:optional, :post_id, {:remote_type, _, [{:atom, _, String}, {:atom, _, :t}, []]}} =
+               map_entry(type, :post_id, :optional)
+
+      # belongs_to :author (attribute_type :integer, allow_nil? false)
+      # → required(:author_id) => integer()
+      assert {:required, :author_id, {:type, _, :integer, []}} =
+               map_entry(type, :author_id, :required)
+    end
+
+    test "accepted FK keys appear in the update input type" do
+      type = fetch_type(@comment, :retarget_input)
+
+      assert {:optional, :post_id, {:remote_type, _, [{:atom, _, String}, {:atom, _, :t}, []]}} =
+               map_entry(type, :post_id, :optional)
+    end
+
+    test "FK inputs are members of the closed map alongside attribute inputs" do
+      type = fetch_type(@comment, :create_input)
+
+      keys =
+        Enum.map(map_entries(type), fn {:type, _, kind, [{:atom, _, key}, _]} -> {kind, key} end)
+
+      assert {:map_field_exact, :body} in keys
+      assert {:map_field_exact, :author_id} in keys
+      assert {:map_field_assoc, :post_id} in keys
+      # closed map: nothing beyond the accepted surface
+      assert length(keys) == 3
+    end
+
+    test "positional FK args are typed instead of term()" do
+      spec = fetch_spec(@comment, {:repost, 4})
+      assert [{:type, _, :fun, [{:type, _, :product, args}, _]}] = spec
+
+      assert {:remote_type, _, [{:atom, _, String}, {:atom, _, :t}, []]} = Enum.at(args, 1)
+    end
+  end
+
   describe "return types" do
     test "non-bang create returns ok/error/bulk union" do
       spec = fetch_spec(@post, {:create, 3})

@@ -35,8 +35,14 @@ defmodule DialyzerFixtures.Thing do
     end
   end
 
+  relationships do
+    # the FK attribute (parent_id, :uuid) is synthesized by a DSL transformer;
+    # the generated input type must still include it when accepted
+    belongs_to :parent, DialyzerFixtures.Thing
+  end
+
   actions do
-    default_accept [:name, :kind, :count]
+    default_accept [:name, :kind, :count, :parent_id]
     defaults [:read, :destroy]
 
     create :create do

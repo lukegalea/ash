@@ -12,5 +12,7 @@ defmodule Ash.Test.InterfaceSpec.Domain do
     resource(Ash.Test.InterfaceSpec.Comment) do
       define :comment, action: :create
     end
+
+    resource(Ash.Test.InterfaceSpec.Author)
   end
 end
