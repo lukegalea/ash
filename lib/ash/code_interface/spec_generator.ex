@@ -38,12 +38,14 @@ defmodule Ash.CodeInterface.SpecGenerator do
   changes/validations/preparations observe: post-cast, with defaults applied,
   string keys rewritten to atoms) is narrower. In particular:
 
-  * map keys are shown in canonical atom form; the runtime also accepts and
-    normalizes string keys
-  * enum-ish values are shown as atom literals; string forms are accepted and
-    normalized at runtime
-  * datetime-ish types are shown as canonical Elixir structs; ISO8601 strings
-    are accepted and normalized at runtime
+   * map keys are shown in canonical atom form; the runtime also accepts and
+     normalizes string keys
+   * enum-ish values are shown as atom literals; string forms are accepted and
+     normalized at runtime
+   * datetime-ish types are shown as canonical Elixir structs; ISO8601 strings
+     are accepted and normalized at runtime
+   * accepted `belongs_to` foreign-key inputs (e.g. `requested_role_id`) are
+     included, typed after the FK attribute the relationship defines
 
   Specs are intentionally not narrowed below what the runtime accepts beyond
   the documented caveats (the RFC's soundness rule: never narrow): where the
@@ -410,7 +412,7 @@ defmodule Ash.CodeInterface.SpecGenerator do
       action_accept(resource, action)
       |> List.wrap()
       |> Enum.flat_map(fn name ->
-        case Ash.Resource.Info.attribute(resource, name) do
+        case accepted_attribute(resource, name) do
           nil ->
             []
 
@@ -443,6 +445,57 @@ defmodule Ash.CodeInterface.SpecGenerator do
     |> Enum.uniq_by(fn {name, _, _} -> name end)
   end
 
+  # Resolves an accepted input name to its attribute definition. Beyond real
+  # attributes, this covers the foreign-key attributes of `belongs_to`
+  # relationships: those attributes are synthesized by a DSL transformer
+  # (`Ash.Resource.Transformers.BelongsToAttribute`) that runs *after* the
+  # `before_compile` hook generating these specs, so an accepted FK such as
+  # `requested_role_id` is not (yet) a resource attribute at generation time.
+  # Reading the relationship's own definition keeps the generated input map
+  # closed over the full accepted surface (FK inputs included) without
+  # waiting for transformers.
+  defp accepted_attribute(resource, name) do
+    case Ash.Resource.Info.attribute(resource, name) do
+      nil -> belongs_to_fk_attribute(resource, name)
+      attribute -> attribute
+    end
+  end
+
+  # Mirrors the attribute `BelongsToAttribute` would create:
+  #
+  #   * name: the relationship's `source_attribute` (defaults to `<name>_id`)
+  #   * type: `attribute_type` override, else `:uuid`
+  #   * allow_nil?: false for primary-key FKs, else the relationship's
+  #     `allow_nil?`; FK attributes carry no default
+  #
+  # Only relationships that define their attribute participate (`define_attribute?
+  # false` means the FK does not exist unless declared explicitly, in which case
+  # the plain attribute lookup already resolved it).
+  defp belongs_to_fk_attribute(resource, name) do
+    resource
+    |> Ash.Resource.Info.relationships()
+    |> Enum.find(&belongs_to_fk?(&1, name))
+    |> case do
+      nil ->
+        nil
+
+      relationship ->
+        %{
+          name: relationship.source_attribute,
+          type: relationship.attribute_type || :uuid,
+          constraints: [],
+          allow_nil?: if(relationship.primary_key?, do: false, else: relationship.allow_nil?),
+          default: nil
+        }
+    end
+  end
+
+  defp belongs_to_fk?(relationship, name) do
+    relationship.type == :belongs_to and
+      Map.get(relationship, :define_attribute?, true) and
+      (relationship.source_attribute == name or relationship.name == name)
+  end
+
   # Resolve the action's accepted attributes without waiting for DSL
   # transformers (specs are generated in `before_compile`, before
   # `Ash.Resource.Transformers.DefaultAccept` runs), mirroring that
@@ -472,22 +525,14 @@ defmodule Ash.CodeInterface.SpecGenerator do
 
   defp resolve_accept(resource, action) do
     default_accept =
-      case raw_section_opt(resource, [:actions], :default_accept) do
-        :not_found ->
-          if Ash.Resource.Info.embedded?(resource), do: :*, else: []
-
-        value ->
-          value
+      case default_accept_option(resource) do
+        nil -> if Ash.Resource.Info.embedded?(resource), do: :*, else: []
+        value -> value
       end
 
-    case Spark.Dsl.Extension.get_opt(resource, [:actions], :default_accept) do
-      nil -> if Ash.Resource.Info.embedded?(resource), do: :*, else: []
-      value -> value
-    end
-
-    # Before transformers run, an unspecified `accept` shows up as `[]`, so an
-    # empty accept falls back to `default_accept`. Falling back is the sound
-    # direction (the accepted contract must not be narrower than the runtime).
+    # An unspecified `accept` shows up as `nil`/`[]`, so an empty accept falls
+    # back to `default_accept`. Falling back is the sound direction (the
+    # accepted contract must not be narrower than the runtime).
     accept = Map.get(action, :accept) || []
 
     accept =
@@ -505,7 +550,7 @@ defmodule Ash.CodeInterface.SpecGenerator do
     end)
     |> case do
       [] ->
-        # The raw DSL config may not be readable yet while the resource itself
+        # The DSL config may not be readable yet while the resource itself
         # is still compiling; widening to all public writable attributes keeps
         # the accepted contract sound (never narrower than the runtime).
         if action.type in [:create, :update] do
@@ -519,41 +564,22 @@ defmodule Ash.CodeInterface.SpecGenerator do
     end
   end
 
-  # For the resource currently being compiled (specs are generated in its
-  # `before_compile`, before DSL transformers run), section options are read
-  # from the raw DSL config attribute; compiled resources no longer carry it,
-  # but their action structs are already transformed, so the fallback there
-  # is only reached for already-correct accepts.
-  defp raw_section_opt(resource, path, key) do
-    config = Module.get_attribute(resource, :spark_dsl_config)
-
-    case config do
-      %{} = config ->
-        section =
-          Enum.find_value(config, fn
-            {section_path, %{} = value} when is_list(section_path) ->
-              if section_path == path, do: value
-
-            _ ->
-              nil
-          end)
-
-        case section do
-          %{opts: opts} when is_list(opts) ->
-            case Keyword.fetch(opts, key) do
-              {:ok, value} -> value
-              :error -> :not_found
-            end
-
-          _ ->
-            :not_found
-        end
+  # Reads the resource's `default_accept` while the resource is still being
+  # compiled (specs are generated in the `before_compile` hook, *before* the
+  # `Ash.Resource.Transformers.DefaultAccept` transformer runs). In that phase
+  # the section options are neither persisted as functions nor as a module
+  # attribute yet — they only live in the compiler process dictionary under
+  # `{resource, :spark, path}` (see `Spark.Dsl.Extension`). For
+  # already-compiled hosts (domain/namespace generation) the process entry is
+  # gone and `Spark.Dsl.Extension.get_opt/3` resolves it instead.
+  defp default_accept_option(resource) do
+    case Process.get({resource, :spark, [:actions]}) do
+      %{opts: opts} when is_list(opts) ->
+        Keyword.get(opts, :default_accept)
 
       _ ->
-        :not_found
+        Spark.Dsl.Extension.get_opt(resource, [:actions], :default_accept)
     end
-  rescue
-    _ -> :not_found
   end
 
   defp public_writable_attributes(resource) do
@@ -586,7 +612,7 @@ defmodule Ash.CodeInterface.SpecGenerator do
       argument = Enum.find(action.arguments, &(&1.name == key)) ->
         to_spec_type(argument.type, argument.constraints || [])
 
-      attribute = Ash.Resource.Info.attribute(resource, key) ->
+      attribute = accepted_attribute(resource, key) ->
         to_spec_type(attribute.type, attribute.constraints || [])
 
       custom_input = Enum.find(interface.custom_inputs || [], &(&1.name == key)) ->
