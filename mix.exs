@@ -121,7 +121,7 @@ defmodule Ash.MixProject do
         "documentation/how-to/prevent-concurrent-writes.livemd",
         "documentation/how-to/wrap-external-apis.livemd",
         "CHANGELOG.md"
-      ],
+      ] ++ extra_docs(),
       groups_for_extras: [
         "Start Here": [
           "readme.md",
@@ -350,6 +350,15 @@ defmodule Ash.MixProject do
         Other: ~r/.*/
       ]
     ]
+  end
+
+  # EXTRA_DOCS=AGENTS.md mix docs routes standalone agent docs (AGENTS.md,
+  # usage rules output) through the extras pipeline so broken refs warn like
+  # any other doc. The value is a single Path.wildcard glob; e.g.
+  # EXTRA_DOCS='usage-rules.md' or EXTRA_DOCS='usage-rules/*.md'. CI may add
+  # warnings_as_errors: true.
+  defp extra_docs do
+    if glob = System.get_env("EXTRA_DOCS"), do: Path.wildcard(glob), else: []
   end
 
   defp package do
